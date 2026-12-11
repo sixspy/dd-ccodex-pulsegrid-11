@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pulsegrid.security.pin_seal import seal_pin
+
+#: 与 pipeline.late_guard.LATE_ACT_COVER 保持一致（SQL 聚合不便跨层导入常量）。
+LATE_ACT_COVER = "LATE_ACT_COVER"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS duty_ops (
@@ -102,18 +106,23 @@ class SqliteStore:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._conn: sqlite3.Connection | None = None
+        # 单连接被 FastAPI 线程池与压测线程共享；所有 SQL 访问串行化，
+        # RLock 允许 transaction() 临界区内的 insert_* 同线程重入。
+        self._lock = threading.RLock()
 
     def connect(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         self._conn = conn
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -122,8 +131,9 @@ class SqliteStore:
         return self._conn
 
     def ensure_schema(self) -> None:
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
 
     def _count(self, table: str) -> int:
         allowed = {
@@ -136,7 +146,8 @@ class SqliteStore:
         }
         if table not in allowed:
             raise ValueError("未知表")
-        row = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+        with self._lock:
+            row = self.conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
         return int(row["n"])
 
     def count_inbox(self) -> int:
@@ -195,155 +206,237 @@ class SqliteStore:
         self.conn.commit()
 
     def duty_by_badge(self, badge: str) -> dict | None:
-        row = self.conn.execute("SELECT * FROM duty_ops WHERE badge = ?", (badge,)).fetchone()
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM duty_ops WHERE badge = ?", (badge,)).fetchone()
         return dict(row) if row else None
 
     def list_types(self) -> list[dict]:
-        return [dict(row) for row in self.conn.execute("SELECT * FROM type_catalog ORDER BY type_id")]
-
-    def list_link_board(self) -> list[dict]:
-        return [dict(row) for row in self.conn.execute("SELECT * FROM link_counters ORDER BY common_addr")]
-
-    def list_inbox(self, limit: int = 40) -> list[dict]:
-        rows = self.conn.execute(
-            """
-            SELECT id, batch_no, hex_body, note, received_at, frame_count, operator_badge
-            FROM apdu_inbox ORDER BY id DESC LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM type_catalog ORDER BY type_id").fetchall()
         return [dict(row) for row in rows]
 
-    def list_telemetry(self, limit: int = 200, bay: str = "") -> list[dict]:
-        if bay:
+    def list_link_board(self) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM link_counters ORDER BY common_addr").fetchall()
+        return [dict(row) for row in rows]
+
+    def list_inbox(self, limit: int = 40) -> list[dict]:
+        with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM telemetry_ledger WHERE bay_code = ? ORDER BY id DESC LIMIT ?",
-                (bay, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM telemetry_ledger ORDER BY id DESC LIMIT ?",
+                """
+                SELECT id, batch_no, hex_body, note, received_at, frame_count, operator_badge
+                FROM apdu_inbox ORDER BY id DESC LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def list_quarantine(self, limit: int = 200) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM quarantine_lane ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+    def list_telemetry(self, limit: int = 200, bay: str = "") -> list[dict]:
+        with self._lock:
+            if bay:
+                rows = self.conn.execute(
+                    "SELECT * FROM telemetry_ledger WHERE bay_code = ? ORDER BY id DESC LIMIT ?",
+                    (bay, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM telemetry_ledger ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_quarantine(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM quarantine_lane ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_telemetry(self, common_addr: int, ioa: int) -> dict | None:
+        """该测点 (公共地址, IOA) 当前最新一条已落正式册行（现行基线）。"""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM telemetry_ledger
+                WHERE common_addr = ? AND ioa = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (int(common_addr), int(ioa)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_current_telemetry(self) -> list[dict]:
+        """每个测点只取最大 id 行 —— 调度屏的现行值快照。"""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT t.* FROM telemetry_ledger t
+                JOIN (
+                    SELECT common_addr, ioa, MAX(id) AS max_id
+                    FROM telemetry_ledger
+                    GROUP BY common_addr, ioa
+                ) m ON t.id = m.max_id
+                ORDER BY t.common_addr, t.ioa
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_batch_suite(self, limit: int = 50) -> list[dict]:
+        """齐套看板：按批次对账（入箱帧数 vs 入册对象行 vs 隔离帧）。
+
+        甲口径下含 LATE_ACT_COVER 的批次一律 ``late_rejected``，
+        由路由层映射为不可标成功的裁定。
+        """
+        batches = self.list_inbox(limit)
+        result: list[dict] = []
+        with self._lock:
+            for batch in batches:
+                batch_no = batch["batch_no"]
+                tel = self.conn.execute(
+                    "SELECT COUNT(*) AS n FROM telemetry_ledger WHERE batch_no = ?",
+                    (batch_no,),
+                ).fetchone()
+                quar = self.conn.execute(
+                    """
+                    SELECT COUNT(*) AS n,
+                           COALESCE(SUM(CASE WHEN reason_code = ? THEN 1 ELSE 0 END), 0) AS late_n
+                    FROM quarantine_lane WHERE batch_no = ?
+                    """,
+                    (LATE_ACT_COVER, batch_no),
+                ).fetchone()
+                result.append(
+                    {
+                        "inbox_id": batch["id"],
+                        "batch_no": batch_no,
+                        "note": batch["note"],
+                        "received_at": batch["received_at"],
+                        "operator_badge": batch["operator_badge"],
+                        "frame_count": int(batch["frame_count"]),
+                        "ledger_rows": int(tel["n"]),
+                        "quarantine_rows": int(quar["n"]),
+                        "late_cover_rows": int(quar["late_n"]),
+                    }
+                )
+        return result
+
     def insert_inbox(self, batch_no: str, hex_body: str, note: str, frame_count: int, badge: str) -> int:
-        cur = self.conn.execute(
-            """
-            INSERT INTO apdu_inbox (batch_no, hex_body, note, received_at, frame_count, operator_badge)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (batch_no, hex_body, note, utc_stamp(), frame_count, badge),
-        )
-        return int(cur.lastrowid)
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                INSERT INTO apdu_inbox (batch_no, hex_body, note, received_at, frame_count, operator_badge)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (batch_no, hex_body, note, utc_stamp(), frame_count, badge),
+            )
+            return int(cur.lastrowid)
 
     def insert_telemetry(self, row: dict) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO telemetry_ledger (
-                inbox_id, batch_no, frame_index, type_id, type_name, cot, cot_name,
-                common_addr, ioa, value_text, quality, time_tag, ns, nr, bay_code, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row["inbox_id"],
-                row["batch_no"],
-                row["frame_index"],
-                row["type_id"],
-                row["type_name"],
-                row["cot"],
-                row["cot_name"],
-                row["common_addr"],
-                row["ioa"],
-                row["value_text"],
-                row["quality"],
-                row["time_tag"],
-                row["ns"],
-                row["nr"],
-                row["bay_code"],
-                utc_stamp(),
-            ),
-        )
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO telemetry_ledger (
+                    inbox_id, batch_no, frame_index, type_id, type_name, cot, cot_name,
+                    common_addr, ioa, value_text, quality, time_tag, ns, nr, bay_code, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["inbox_id"],
+                    row["batch_no"],
+                    row["frame_index"],
+                    row["type_id"],
+                    row["type_name"],
+                    row["cot"],
+                    row["cot_name"],
+                    row["common_addr"],
+                    row["ioa"],
+                    row["value_text"],
+                    row["quality"],
+                    row["time_tag"],
+                    row["ns"],
+                    row["nr"],
+                    row["bay_code"],
+                    utc_stamp(),
+                ),
+            )
 
     def insert_quarantine(self, row: dict) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO quarantine_lane (
-                inbox_id, batch_no, frame_index, reason_code, reason_text, hex_slice,
-                type_id, common_addr, ioa, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                row["inbox_id"],
-                row["batch_no"],
-                row["frame_index"],
-                row["reason_code"],
-                row["reason_text"],
-                row["hex_slice"],
-                row.get("type_id"),
-                row.get("common_addr"),
-                row.get("ioa"),
-                utc_stamp(),
-            ),
-        )
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO quarantine_lane (
+                    inbox_id, batch_no, frame_index, reason_code, reason_text, hex_slice,
+                    type_id, common_addr, ioa, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["inbox_id"],
+                    row["batch_no"],
+                    row["frame_index"],
+                    row["reason_code"],
+                    row["reason_text"],
+                    row["hex_slice"],
+                    row.get("type_id"),
+                    row.get("common_addr"),
+                    row.get("ioa"),
+                    utc_stamp(),
+                ),
+            )
 
     def save_link(self, row: dict) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO link_counters (
-                common_addr, peer_name, expected_ns, unacked, last_nr, phase,
-                k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
-                holder_badge, last_seen, window_state
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(common_addr) DO UPDATE SET
-                peer_name = excluded.peer_name,
-                expected_ns = excluded.expected_ns,
-                unacked = excluded.unacked,
-                last_nr = excluded.last_nr,
-                phase = excluded.phase,
-                k_max = excluded.k_max,
-                w_max = excluded.w_max,
-                u_startdt = excluded.u_startdt,
-                u_stopdt = excluded.u_stopdt,
-                u_testfr = excluded.u_testfr,
-                s_frames = excluded.s_frames,
-                i_frames = excluded.i_frames,
-                holder_badge = excluded.holder_badge,
-                last_seen = excluded.last_seen,
-                window_state = excluded.window_state
-            """,
-            (
-                row["common_addr"],
-                row["peer_name"],
-                row["expected_ns"],
-                row["unacked"],
-                row["last_nr"],
-                row["phase"],
-                row["k_max"],
-                row["w_max"],
-                row["u_startdt"],
-                row["u_stopdt"],
-                row["u_testfr"],
-                row["s_frames"],
-                row["i_frames"],
-                row["holder_badge"],
-                row["last_seen"],
-                row["window_state"],
-            ),
-        )
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO link_counters (
+                    common_addr, peer_name, expected_ns, unacked, last_nr, phase,
+                    k_max, w_max, u_startdt, u_stopdt, u_testfr, s_frames, i_frames,
+                    holder_badge, last_seen, window_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(common_addr) DO UPDATE SET
+                    peer_name = excluded.peer_name,
+                    expected_ns = excluded.expected_ns,
+                    unacked = excluded.unacked,
+                    last_nr = excluded.last_nr,
+                    phase = excluded.phase,
+                    k_max = excluded.k_max,
+                    w_max = excluded.w_max,
+                    u_startdt = excluded.u_startdt,
+                    u_stopdt = excluded.u_stopdt,
+                    u_testfr = excluded.u_testfr,
+                    s_frames = excluded.s_frames,
+                    i_frames = excluded.i_frames,
+                    holder_badge = excluded.holder_badge,
+                    last_seen = excluded.last_seen,
+                    window_state = excluded.window_state
+                """,
+                (
+                    row["common_addr"],
+                    row["peer_name"],
+                    row["expected_ns"],
+                    row["unacked"],
+                    row["last_nr"],
+                    row["phase"],
+                    row["k_max"],
+                    row["w_max"],
+                    row["u_startdt"],
+                    row["u_stopdt"],
+                    row["u_testfr"],
+                    row["s_frames"],
+                    row["i_frames"],
+                    row["holder_badge"],
+                    row["last_seen"],
+                    row["window_state"],
+                ),
+            )
 
     @contextmanager
     def transaction(self):
-        try:
-            yield
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+        # 整个临界区持连接锁：配合 Dispatcher 的入册锁，保证
+        # 「读基线→裁定→写册/廊」对并发冲刷是串行且原子提交的。
+        with self._lock:
+            try:
+                yield
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise

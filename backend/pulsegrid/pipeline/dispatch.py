@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from pulsegrid.asdu.cot_book import cot_fits
 from pulsegrid.asdu.decode import AsduView, decode_asdu
 from pulsegrid.asdu.measurand import ENGINEERING_TYPES
@@ -9,6 +11,7 @@ from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.link.apci import parse_apci
 from pulsegrid.link.seq_window import PeerSlot
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
+from pulsegrid.pipeline.late_guard import LATE_ACT_COVER, LateCoverGuard
 from pulsegrid.pipeline.reasons import explain
 from pulsegrid.pipeline.verdict import FrameVerdict
 from pulsegrid.store.sqlite_store import SqliteStore
@@ -35,6 +38,11 @@ class Dispatcher:
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        # pulsegrid-11：同一进程内所有入册串行过闸。迟到确认的
+        # 「读基线→防覆裁定→写册/入廊」因此对并发冲刷原子化，
+        # 两路迟到包不可能在彼此的检查-写入间隙互相覆盖。
+        self._ingest_lock = threading.RLock()
+        self.late_guard = LateCoverGuard(store)
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
         slices = self._slices(hex_body)
@@ -43,6 +51,10 @@ class Dispatcher:
         return {"frames": [item.to_dict() for item in verdicts]}
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
+        with self._ingest_lock:
+            return self._ingest_locked(badge=badge, batch_no=batch_no, hex_body=hex_body, note=note)
+
+    def _ingest_locked(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
         slices = self._slices(hex_body)
         with self.store.transaction():
             slots = self._load_slots()
@@ -50,6 +62,7 @@ class Dispatcher:
             inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
             ledger_rows = 0
             quarantine_rows = 0
+            late_blocked = 0
             for item in verdicts:
                 if item.disposition == "ledger":
                     for obj in item.objects:
@@ -74,6 +87,8 @@ class Dispatcher:
                         )
                         ledger_rows += 1
                 elif item.disposition == "quarantine":
+                    if item.reason_code == LATE_ACT_COVER:
+                        late_blocked += 1
                     self.store.insert_quarantine(
                         {
                             "inbox_id": inbox_id,
@@ -97,6 +112,7 @@ class Dispatcher:
             "frame_count": len(verdicts),
             "ledger_rows": ledger_rows,
             "quarantine_rows": quarantine_rows,
+            "late_cover_blocked": late_blocked,
             "frames": [item.to_dict() for item in verdicts],
         }
 
@@ -133,6 +149,9 @@ class Dispatcher:
         hinted = ca_hint(note)
         focus: int | None = None
         verdicts: list[FrameVerdict] = []
+        # 批内水位：本批先行帧若裁定入册，其基线立即对后续帧可见，
+        # 使「同批新帧在前、旧帧在后」也能被防覆闸拦下。
+        watermark: dict[tuple[int, int], dict] = {}
         for index, piece in enumerate(slices):
             hx = piece.raw.hex()
             if piece.garbage:
@@ -152,7 +171,7 @@ class Dispatcher:
             if apci.kind == "S":
                 verdicts.append(self._on_s(index, hx, apci, slots, hinted, focus))
                 continue
-            verdict, focus_ca = self._on_i(index, hx, apci, slots, badge)
+            verdict, focus_ca = self._on_i(index, hx, apci, slots, badge, watermark)
             if focus_ca is not None:
                 focus = focus_ca
             verdicts.append(verdict)
@@ -183,7 +202,7 @@ class Dispatcher:
             index, "S", "link", f"监视确认 N(R)={apci.nr} · {slot.peer_name}", common_addr=common, nr=apci.nr, hex_slice=hx
         )
 
-    def _on_i(self, index, hx, apci, slots, badge) -> tuple[FrameVerdict, int | None]:
+    def _on_i(self, index, hx, apci, slots, badge, watermark) -> tuple[FrameVerdict, int | None]:
         if not apci.asdu:
             return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr), None
         view = decode_asdu(apci.asdu, self.catalog)
@@ -214,12 +233,39 @@ class Dispatcher:
             verdict.summary = f"测试不入册 · {summary}"
             verdict.objects = shaped
             return verdict, view.common_addr
+        # pulsegrid-11 时序防覆面（甲口径）：迟到激活确认不得回盖已落正式基线。
+        block = self.late_guard.check(
+            cot=view.cot,
+            common_addr=view.common_addr,
+            objects=shaped,
+            overlay=watermark,
+        )
+        if block is not None:
+            verdict = self._from_view(
+                index, hx, view, "quarantine", LATE_ACT_COVER, block.detail, apci.ns, apci.nr
+            )
+            verdict.ioa = block.ioa
+            for obj in shaped:
+                if int(obj["ioa"]) == block.ioa:
+                    verdict.bay_code = obj.get("bay_code", "")
+                    break
+            verdict.objects = []
+            return verdict, view.common_addr
         verdict = self._from_view(index, hx, view, "ledger", "", "", apci.ns, apci.nr)
         verdict.objects = shaped
         verdict.summary = "、".join(obj["value_text"] for obj in shaped) or view.type_name
         if shaped:
             verdict.ioa = shaped[0]["ioa"]
             verdict.bay_code = shaped[0]["bay_code"]
+        # 登记批内水位：本帧随后会在 ingest 的落册循环中写入 telemetry_ledger。
+        for obj in shaped:
+            watermark[(view.common_addr, int(obj["ioa"]))] = {
+                "batch_no": f"本批第{index}帧",
+                "value_text": obj["value_text"],
+                "time_tag": obj.get("time_tag") or "",
+                "cot": view.cot,
+                "id": None,
+            }
         return verdict, view.common_addr
 
     def _shape_objects(self, view: AsduView):

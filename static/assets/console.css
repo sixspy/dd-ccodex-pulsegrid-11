@@ -127,3 +127,33 @@ th { color: var(--muted); font-weight: 500; position: sticky; top: 36px; backgro
 }
 .hex { font-family: Consolas, monospace; word-break: break-all; color: var(--mint); }
 .empty { color: var(--muted); padding: 12px; }
+
+/* pulsegrid-11：齐套看板 / 裁定徽章 / 现行标记 */
+.pill-danger { color: #ffd7d0; border-color: #8a4438; background: rgba(224, 122, 106, 0.16); }
+.pill-ok { color: var(--ok); }
+.h2-hint { font-size: 11px; font-weight: 400; letter-spacing: 0; color: var(--muted); margin-left: 8px; }
+.badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 12px;
+  line-height: 1.7;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.badge-ok { color: #0e1511; background: var(--ok); border-color: var(--ok); font-weight: 600; }
+.badge-bad { color: #ffe3dd; background: #7a352b; border-color: var(--danger); font-weight: 600; }
+.badge-warn { color: var(--amber); border-color: #6d5630; background: rgba(226, 177, 90, 0.12); }
+.badge-link { color: var(--mint); }
+.suite-board { border-top: 1px solid var(--line); padding: 10px 12px 14px; display: grid; gap: 8px; }
+.suite-board h3 { margin: 0; font-size: 13px; letter-spacing: 0.08em; color: var(--amber); }
+.suite-banner { border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font-size: 13px; }
+.banner-bad { color: #ffd7d0; border-color: #8a4438; background: rgba(224, 122, 106, 0.12); }
+.banner-ok { color: var(--ok); border-color: #3f6b52; background: rgba(125, 206, 160, 0.08); }
+.suite-table { font-size: 12.5px; }
+.suite-table th { position: static; }
+.suite-table td, .suite-table th { padding: 4px 6px; }
+.suite-table tr.suite-late { background: rgba(224, 122, 106, 0.10); }
+.suite-batch { word-break: break-all; }
+.policy-note { line-height: 1.6; font-size: 12px; }
+

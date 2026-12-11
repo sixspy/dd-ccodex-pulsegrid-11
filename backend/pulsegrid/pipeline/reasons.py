@@ -25,6 +25,7 @@ TEXT = {
     "BACKLOG": "未确认I帧超过窗口k",
     "DUAL_MASTER": "另一工牌仍占用未确认窗口",
     "LINK_STOPPED": "链路停传期间收到I帧",
+    "LATE_ACT_COVER": "迟到激活确认禁覆盖已落正式",
 }
 
 

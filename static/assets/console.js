@@ -17,8 +17,11 @@ createApp({
     const stations = ref([]);
     const inbox = ref([]);
     const telemetry = ref([]);
+    const currentRows = ref([]);
     const quarantine = ref([]);
     const links = ref([]);
+    const suiteRows = ref([]);
+    const suiteLatest = ref(null);
     const frames = ref([]);
     const batchNo = ref("");
     const hexBody = ref("");
@@ -44,11 +47,27 @@ createApp({
       return telemetry.value.filter((row) => row.bay_code === bay);
     });
     const visibleQuarantine = computed(() => quarantine.value);
+    const currentIds = computed(() => new Set(currentRows.value.map((row) => row.id)));
+    const latestSuiteStatus = computed(() => (suiteLatest.value ? suiteLatest.value.suite_status : ""));
+    const latestPillText = computed(() => {
+      if (!suiteLatest.value) return "齐套 —";
+      return `齐套 · ${suiteLatest.value.suite_label}`;
+    });
     const linkHint = computed(() => {
       const found = selectedBay.value;
       if (!found) return "未选间隔时，启动帧记到链路广播";
       return `当前公共地址 ${found.station.common_addr} · ${found.station.link_phase}`;
     });
+
+    function suiteBadgeClass(status) {
+      if (status === "late_rejected") return "badge-bad";
+      if (status === "booked") return "badge-ok";
+      if (status === "link_only") return "badge-link";
+      return "badge-warn";
+    }
+    function suiteRowClass(row) {
+      return row.suite_status === "late_rejected" ? "suite-late" : "";
+    }
 
     function tick() {
       const now = new Date();
@@ -74,18 +93,23 @@ createApp({
     }
 
     async function refresh() {
-      const [yard, box, tel, quar, board] = await Promise.all([
+      const [yard, box, tel, current, quar, board, suite] = await Promise.all([
         api("/api/stream/yard"),
         api("/api/stream/inbox"),
         api("/api/ledger/telemetry"),
+        api("/api/ledger/current"),
         api("/api/ledger/quarantine"),
         api("/api/ledger/link-board"),
+        api("/api/ledger/suite-board"),
       ]);
       stations.value = yard.stations || [];
       inbox.value = box.rows || [];
       telemetry.value = tel.rows || [];
+      currentRows.value = current.rows || [];
       quarantine.value = quar.rows || [];
       links.value = board.rows || [];
+      suiteRows.value = suite.rows || [];
+      suiteLatest.value = suite.latest || null;
     }
 
     async function enter() {
@@ -194,9 +218,11 @@ createApp({
     onBeforeUnmount(() => clearInterval(timer));
 
     return {
-      badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
-      batchNo, hexBody, note, selected, clock, error, busy, signedIn,
+      badge, pin, me, stations, inbox, telemetry, currentRows, quarantine, links,
+      suiteRows, suiteLatest, latestSuiteStatus, latestPillText, currentIds,
+      frames, batchNo, hexBody, note, selected, clock, error, busy, signedIn,
       visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
+      suiteBadgeClass, suiteRowClass,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
     };
   },
@@ -221,6 +247,7 @@ createApp({
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
+          <span class="pill" :class="latestSuiteStatus === 'late_rejected' ? 'pill-danger' : 'pill-ok'">{{ latestPillText }}</span>
         </div>
         <button @click="logout">交班</button>
       </header>
@@ -253,6 +280,26 @@ createApp({
             <div class="muted">最近入箱 {{ inbox.length }} 批</div>
             <div v-for="row in inbox" :key="row.id" class="tree-point">{{ row.batch_no }} · {{ row.frame_count }} 帧 · {{ row.note }}</div>
           </div>
+          <div class="suite-board">
+            <h3>齐套看板 · 批次裁定</h3>
+            <div v-if="suiteLatest" class="suite-banner" :class="suiteLatest.suite_status === 'late_rejected' ? 'banner-bad' : 'banner-ok'">
+              最新批次 {{ suiteLatest.batch_no }}：{{ suiteLatest.suite_label }}
+              <template v-if="suiteLatest.suite_status === 'late_rejected'">——迟到激活确认已在时序闸口拒覆，正式基线未动，未标成功</template>
+            </div>
+            <table class="suite-table">
+              <thead><tr><th>批次</th><th>帧</th><th>入册</th><th>隔离</th><th>裁定</th></tr></thead>
+              <tbody>
+                <tr v-for="row in suiteRows" :key="row.inbox_id" :class="suiteRowClass(row)">
+                  <td class="suite-batch">{{ row.batch_no }}</td>
+                  <td>{{ row.frame_count }}</td>
+                  <td>{{ row.ledger_rows }}</td>
+                  <td>{{ row.quarantine_rows }}</td>
+                  <td><span class="badge" :class="suiteBadgeClass(row.suite_status)">{{ row.suite_label }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="muted policy-note">PG-LATE-11 已定口径（甲）：迟到激活确认到闸即拒，不写入遥测册、不回盖现行基线，整帧入隔离廊留痕；看板对该批只给「迟到拒覆」，绝不标最新成功。</div>
+          </div>
         </div>
         <div class="pane">
           <h2>即时译码</h2>
@@ -279,7 +326,7 @@ createApp({
               <tr v-for="row in visibleTelemetry" :key="row.id" @click="showRow(row)">
                 <td>{{ row.bay_code }}</td>
                 <td>{{ row.ioa }}</td>
-                <td>{{ row.value_text }}</td>
+                <td>{{ row.value_text }}<span v-if="currentIds.has(row.id)" class="badge badge-ok">现行</span></td>
                 <td>{{ row.quality }}</td>
                 <td>{{ row.cot_name }}</td>
               </tr>
@@ -288,7 +335,7 @@ createApp({
           <div v-if="!visibleTelemetry.length" class="empty">这一侧还没有入册值。</div>
         </div>
         <div class="dock-col">
-          <h2>隔离廊</h2>
+          <h2>隔离廊 <span class="h2-hint">迟到拒覆 · 留痕待查</span></h2>
           <table>
             <thead><tr><th>批次</th><th>原因</th><th>说明</th></tr></thead>
             <tbody>
